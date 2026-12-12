@@ -47,6 +47,35 @@ const DEFAULT_ACK_THRESHOLD: u64 = 32;
 /// for the next round.
 const MAX_FF_CANDIDATES: usize = 64;
 
+/// Cooperative time-slice budget for multi-batch drains and reorder replays so
+/// concurrent streaming and HTTP tasks on the same Tokio runtime are not starved.
+const DRAIN_YIELD_BUDGET: std::time::Duration = std::time::Duration::from_millis(16);
+
+struct CooperativeBudget {
+    slice_start: std::time::Instant,
+    steps: usize,
+}
+
+impl CooperativeBudget {
+    fn new() -> Self {
+        Self {
+            slice_start: std::time::Instant::now(),
+            steps: 0,
+        }
+    }
+
+    /// Yield cooperatively after applying multiple batches or once the current
+    /// batch step exceeds [`DRAIN_YIELD_BUDGET`].
+    async fn checkpoint(&mut self) {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > 1 || self.slice_start.elapsed() >= DRAIN_YIELD_BUDGET {
+            tokio::task::yield_now().await;
+            self.slice_start = std::time::Instant::now();
+            self.steps = 0;
+        }
+    }
+}
+
 /// `stats`: the counters the reference exposes for tests and logs.
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -688,12 +717,16 @@ impl Autobee {
             );
         }
 
+        let mut pass_budget = CooperativeBudget::new();
         while !self.is_interrupting() && self.bump.take() > 0 {
             let result = self.drain_pass(changes.as_mut()).await;
             // the reference's `finally`: one bump survives so an append that
             // landed mid-pass gets its own pass
             self.bump.keep_one();
             result?;
+            if !self.is_interrupting() && self.bump.take() > 0 {
+                pass_budget.checkpoint().await;
+            }
         }
 
         if self.is_interrupting() {
@@ -708,6 +741,7 @@ impl Autobee {
 
     /// One pass of the inner drain loop.
     async fn drain_pass(&self, changes: Option<&mut UpdateChanges>) -> Result<()> {
+        let mut batch_budget = CooperativeBudget::new();
         loop {
             if self.is_interrupting() {
                 break;
@@ -731,6 +765,7 @@ impl Autobee {
             }
 
             if self.bump_pending_writers(false).await? {
+                batch_budget.checkpoint().await;
                 continue;
             }
 
@@ -738,6 +773,7 @@ impl Autobee {
                 break;
             }
             self.needs_update.store(true, Ordering::Release);
+            batch_budget.checkpoint().await;
         }
 
         self.flush_local().await?;
@@ -1294,6 +1330,7 @@ impl Autobee {
     /// `_processBatch`.
     async fn process_batch(&self, batch: Vec<Node>) -> Result<()> {
         let mut stack = vec![batch];
+        let mut replay_budget = CooperativeBudget::new();
         while let Some(batch) = stack.pop() {
             let sorted = self.prepare_batch(&batch).await?;
             if let Some(view) = sorted.view {
@@ -1333,6 +1370,9 @@ impl Autobee {
             }
 
             self.apply_batch(&batch, head.optimistic).await?;
+            if !stack.is_empty() || replay_budget.slice_start.elapsed() >= DRAIN_YIELD_BUDGET {
+                replay_budget.checkpoint().await;
+            }
         }
         Ok(())
     }
@@ -1554,7 +1594,10 @@ impl Autobee {
 
     /// `_flushLocal`.
     async fn flush_local(&self) -> Result<()> {
-        while !self.is_interrupting() && self.bump_pending_writers(true).await? {}
+        let mut local_budget = CooperativeBudget::new();
+        while !self.is_interrupting() && self.bump_pending_writers(true).await? {
+            local_budget.checkpoint().await;
+        }
 
         let views = {
             let seeds = self.lock_seeds();
@@ -1803,6 +1846,192 @@ impl Autobee {
         drop(writers);
 
         self.update().await
+    }
+
+    /// Simulates applying `values` as a local batch against an isolated
+    /// in-memory overlay of the current view, without appending to `local`,
+    /// mutating `view` or `working_view`, or changing system writer state.
+    ///
+    /// Returns:
+    /// - `Ok(true)` if the apply handler mutated the overlay view cleanly,
+    /// - `Ok(false)` if the batch produced zero view mutations,
+    /// - `Err(_)` if the session is closed, not writable (when `!optimistic`),
+    ///   or the apply handler returned an error or called `host.interrupt`.
+    pub async fn dry_run(&self, values: Vec<bytes::Bytes>, optimistic: bool) -> Result<bool> {
+        Box::pin(self.dry_run_inner(values, optimistic)).await
+    }
+
+    async fn dry_run_inner(&self, values: Vec<bytes::Bytes>, optimistic: bool) -> Result<bool> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("Autobee closed").into());
+        }
+
+        let (base_length, writable, is_removed) = {
+            let writers = self.writers.lock().await;
+            let local_writer = writers.get(&self.local_key);
+            let next_length = local_writer
+                .map(crate::writers::Writer::next_append_length)
+                .unwrap_or_else(|| self.local.length() + 1);
+            (
+                next_length,
+                writers.writable,
+                local_writer.is_some_and(|writer| writer.is_removed),
+            )
+        };
+        if !optimistic && is_removed {
+            return Err(std::io::Error::other("Not writable").into());
+        }
+        if values.is_empty() {
+            return Ok(false);
+        }
+
+        let (links, hash, system_timestamp, weight) = {
+            let system = self.system.lock().await;
+            let links = system.get_links(Some(&self.local_key));
+            let hash = system.hash;
+            let timestamp = system.timestamp;
+            let weight = match system.get(&self.local_key, false, None).await? {
+                Some(record) => crate::witness::current_weight(Some(&crate::witness::Standing {
+                    weight: record.weight as i64,
+                    max_weight: record.max_weight as i64,
+                    is_genesis: record.is_genesis,
+                })),
+                None if self.local_key == self.key => self.handlers.bootstrap_weight() as i64,
+                None => 0,
+            };
+            (links, hash, timestamp, weight)
+        };
+
+        let now = self.handlers.now();
+        let timestamp = system_timestamp.max(now);
+        let drift = timestamp.saturating_sub(now);
+        let effective_optimistic = optimistic && !writable;
+        let count = values.len() as u64;
+
+        let batch: Vec<Node> = values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| Node {
+                core: None,
+                key: self.local_key,
+                length: base_length + index as u64,
+                weight,
+                version: crate::constants::OPLOG_VERSION,
+                timestamp,
+                links: if index == 0 {
+                    links.clone()
+                } else {
+                    Vec::new()
+                },
+                batch: crate::types::BatchCoords {
+                    start: index as u64,
+                    end: count - 1 - index as u64,
+                },
+                views: None,
+                trusted: Vec::new(),
+                witness: None,
+                approvals: None,
+                optimistic: effective_optimistic,
+                value: Some(value),
+                hash: if index == 0 { hash } else { None },
+                weight_hint: 0,
+                drift,
+            })
+            .collect();
+
+        let user_batch: Vec<Node> = batch
+            .iter()
+            .filter(|node| node.value.as_ref().is_some_and(|value| !value.is_empty()))
+            .cloned()
+            .collect();
+
+        let base_head = self.view.bee().head().filter(|head| head.length > 0);
+        let scratch_store = hypercore::storage::Store::open_with_options(
+            std::path::Path::new("autobee-dry-run"),
+            hypercore::storage::StoreOptions {
+                wal: false,
+                memory: true,
+                ..Default::default()
+            },
+        )?;
+        let scratch_core = match Core::open(
+            &scratch_store,
+            hypercore::CoreOptions {
+                key_pair: Some(hypercore::crypto::KeyPair::generate()),
+                manifest_version: crate::constants::DEFAULT_MANIFEST_VERSION,
+                ..Default::default()
+            },
+        ) {
+            Ok(core) => core,
+            Err(err) => {
+                scratch_store.close();
+                return Err(err.into());
+            }
+        };
+        let scratch_session = Arc::new(scratch_core.session(true));
+        let read_store = self.store.session();
+
+        let run_result = async {
+            let overlay_bee = Bee::from_session(&read_store, Arc::clone(&scratch_session)).await?;
+            if let Some(head) = base_head {
+                overlay_bee.move_to(head).await?;
+            }
+            let overlay_view = ApplyView::new(overlay_bee.clone(), self.handlers.as_ref());
+            let dry_host = DryRunHost::from_base(self);
+            let host = ApplyCalls::new(&dry_host, Some(&batch));
+            let apply_result = overlay_view
+                .apply(&user_batch, self.handlers.as_ref(), &host)
+                .await;
+
+            let outcome = match apply_result {
+                Err(err) => Err(Error::from(err)),
+                Ok(()) => {
+                    if let Some(reason) = dry_host.take_interrupt() {
+                        let message = match reason {
+                            Some(reason) => format!("Apply interrupted: {reason}"),
+                            None => "Apply interrupted".to_string(),
+                        };
+                        Err(std::io::Error::other(message).into())
+                    } else if scratch_session.length() == 0 {
+                        Ok(false)
+                    } else if base_head.is_none() {
+                        // On an empty tree, flushing a batch with zero effective ops
+                        // (for example deleting a missing key) still appends an empty
+                        // root block; require at least one entry to count as a mutation.
+                        let has_entry = overlay_bee
+                            .range(hyperbee::RangeOptions {
+                                limit: Some(1),
+                                ..Default::default()
+                            })
+                            .next()
+                            .await?
+                            .is_some();
+                        Ok(has_entry)
+                    } else {
+                        Ok(true)
+                    }
+                }
+            };
+
+            let close_result = overlay_view.close(self.handlers.as_ref()).await;
+            drop(overlay_view);
+            drop(overlay_bee);
+            match outcome {
+                Ok(mutated) => {
+                    close_result?;
+                    Ok(mutated)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        .await;
+
+        scratch_session.close();
+        scratch_core.close();
+        scratch_store.close();
+        read_store.close().await;
+
+        run_result
     }
 
     /// `_collectApprovals`.
@@ -2380,6 +2609,89 @@ impl crate::apply_calls::Auto for Autobee {
         length: u64,
     ) -> crate::apply_calls::BoxFuture<'a, Result<Link>> {
         Box::pin(async move { self.create_anchor(key, length).await })
+    }
+}
+
+/// Isolated apply host for [`Autobee::dry_run`]. Exposes read-only metadata
+/// from the session while turning writer grants, revocations, anchors, and
+/// interrupts into side-effect-free operations.
+struct DryRunHost {
+    id: String,
+    key: Key,
+    discovery_key: Key,
+    flushes: u64,
+    genesis: bool,
+    interrupted: StdMutex<Option<Option<String>>>,
+}
+
+impl DryRunHost {
+    fn from_base(base: &Autobee) -> Self {
+        Self {
+            id: base.id.clone(),
+            key: base.key,
+            discovery_key: *base.bootstrap.discovery_key(),
+            flushes: base.flushes(),
+            genesis: base.is_genesis(),
+            interrupted: StdMutex::new(None),
+        }
+    }
+
+    fn take_interrupt(&self) -> Option<Option<String>> {
+        self.interrupted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+impl crate::apply_calls::Auto for DryRunHost {
+    fn id(&self) -> Option<&str> {
+        Some(&self.id)
+    }
+
+    fn key(&self) -> Key {
+        self.key
+    }
+
+    fn discovery_key(&self) -> Option<Key> {
+        Some(self.discovery_key)
+    }
+
+    fn name(&self) -> Option<&str> {
+        None
+    }
+
+    fn flushes(&self) -> u64 {
+        self.flushes
+    }
+
+    fn is_genesis(&self) -> bool {
+        self.genesis
+    }
+
+    fn add_writer<'a>(
+        &'a self,
+        _key: Key,
+        _opts: crate::apply_calls::SystemAddWriter,
+    ) -> crate::apply_calls::BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn remove_writer<'a>(&'a self, _key: Key) -> crate::apply_calls::BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt(&self, reason: Option<&str>) {
+        *self.interrupted.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(reason.map(str::to_owned));
+    }
+
+    fn create_anchor<'a>(
+        &'a self,
+        key: Key,
+        length: u64,
+    ) -> crate::apply_calls::BoxFuture<'a, Result<Link>> {
+        Box::pin(async move { Ok(Link { key, length }) })
     }
 }
 
@@ -3329,5 +3641,291 @@ mod tests {
         .await;
         assert!(second.is_ok(), "a second search runs");
         db.close().await.unwrap();
+    }
+
+    struct DryRunTestHandler;
+
+    enum DryOp {
+        Put(Bytes, Bytes),
+        Del(Bytes),
+    }
+
+    impl Handlers for DryRunTestHandler {
+        fn apply<'a, 'b>(
+            &'a self,
+            nodes: &'a [Node],
+            view: &'a Bee,
+            host: &'a ApplyCalls<'a, 'b>,
+        ) -> BoxFuture<'a, crate::apply_calls::Result<()>> {
+            Box::pin(async move {
+                let mut ops = Vec::new();
+                let mut empty_flush = false;
+                for node in nodes {
+                    let Some(raw) = &node.value else {
+                        continue;
+                    };
+                    let text = std::str::from_utf8(raw).unwrap_or("");
+                    if text == "reject" {
+                        return Err(crate::apply_calls::Error::from(
+                            Box::new(std::io::Error::other("rejected op"))
+                                as Box<dyn std::error::Error + Send + Sync>,
+                        ));
+                    }
+                    if text == "interrupt" {
+                        host.interrupt(Some("dry-run-stop"));
+                        return Ok(());
+                    }
+                    if text == "noop" {
+                        continue;
+                    }
+                    if text == "empty_flush" {
+                        empty_flush = true;
+                        continue;
+                    }
+                    if let Some(rest) = text.strip_prefix("put_and_add_writer:") {
+                        host.add_writer([0xAB; 32], AddWriterOptions::writer())
+                            .await?;
+                        if let Some((key, value)) = rest.split_once('=') {
+                            ops.push(DryOp::Put(
+                                Bytes::copy_from_slice(key.as_bytes()),
+                                Bytes::copy_from_slice(value.as_bytes()),
+                            ));
+                        }
+                        continue;
+                    }
+                    if let Some(rest) = text.strip_prefix("put:") {
+                        if let Some((key, value)) = rest.split_once('=') {
+                            ops.push(DryOp::Put(
+                                Bytes::copy_from_slice(key.as_bytes()),
+                                Bytes::copy_from_slice(value.as_bytes()),
+                            ));
+                        }
+                        continue;
+                    }
+                    if let Some(key) = text.strip_prefix("del:") {
+                        ops.push(DryOp::Del(Bytes::copy_from_slice(key.as_bytes())));
+                    }
+                }
+                if !ops.is_empty() || empty_flush {
+                    let mut batch = view.batch();
+                    for op in ops {
+                        match op {
+                            DryOp::Put(key, value) => batch.put(key, value),
+                            DryOp::Del(key) => batch.del(key),
+                        }
+                    }
+                    batch.flush().await.map_err(|err| {
+                        crate::apply_calls::Error::from(
+                            Box::new(err) as Box<dyn std::error::Error + Send + Sync>
+                        )
+                    })?;
+                }
+                Ok(())
+            })
+        }
+
+        fn update<'a>(&'a self, _view: &'a Bee, _changes: &'a Changes) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn fast_forward(&self) -> Option<crate::apply_view::FastForwardOptions> {
+            None
+        }
+    }
+
+    async fn open_dry_run(store: &Corestore) -> Arc<Autobee> {
+        Autobee::open(
+            store,
+            None,
+            Arc::new(DryRunTestHandler) as Arc<dyn Handlers>,
+        )
+        .await
+        .expect("open")
+    }
+
+    #[tokio::test]
+    async fn dry_run_valid_mutating_op_leaves_view_and_local_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_primary_key(dir.path(), [43; 32]).unwrap();
+        let db = open_dry_run(&store).await;
+
+        let mutated = db
+            .dry_run(vec![Bytes::from_static(b"put:hello=world")], false)
+            .await
+            .expect("dry_run valid put");
+        assert!(mutated, "valid mutating op reports true");
+        assert_eq!(db.local.length(), 0, "local oplog remains empty");
+        assert_eq!(db.flushes(), 0, "no system flush occurs");
+        assert!(
+            db.view.bee().get(b"hello").await.unwrap().is_none(),
+            "view key remains absent"
+        );
+        assert!(
+            db.working_view.bee().get(b"hello").await.unwrap().is_none(),
+            "working_view key remains absent"
+        );
+
+        let mutated_with_host = db
+            .dry_run(
+                vec![Bytes::from_static(b"put_and_add_writer:grant=ok")],
+                false,
+            )
+            .await
+            .expect("dry_run host mutation is isolated");
+        assert!(mutated_with_host);
+        assert_eq!(db.local.length(), 0);
+        assert!(db.view.bee().get(b"grant").await.unwrap().is_none());
+        assert!(
+            db.system
+                .lock()
+                .await
+                .get(&[0xAB; 32], true, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "no-op host must not add writers to real system state"
+        );
+
+        // Verify isolation against an already populated view as well.
+        db.append(vec![Bytes::from_static(b"put:hello=world")], false)
+            .await
+            .expect("real append");
+        assert_eq!(db.local.length(), 1);
+        assert_eq!(
+            db.view
+                .bee()
+                .get(b"hello")
+                .await
+                .unwrap()
+                .expect("committed key")
+                .value,
+            Bytes::from_static(b"world")
+        );
+
+        let mutated_overwrite = db
+            .dry_run(vec![Bytes::from_static(b"put:hello=changed")], false)
+            .await
+            .expect("dry_run overwrite");
+        assert!(mutated_overwrite);
+        assert_eq!(db.local.length(), 1, "local length stays unchanged");
+        assert_eq!(
+            db.view
+                .bee()
+                .get(b"hello")
+                .await
+                .unwrap()
+                .expect("original value preserved")
+                .value,
+            Bytes::from_static(b"world")
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dry_run_noop_op_returns_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_primary_key(dir.path(), [44; 32]).unwrap();
+        let db = open_dry_run(&store).await;
+
+        assert!(
+            !db.dry_run(Vec::new(), false)
+                .await
+                .expect("empty batch is a no-op")
+        );
+        assert!(
+            !db.dry_run(vec![Bytes::from_static(b"noop")], false)
+                .await
+                .expect("skipped op is a no-op")
+        );
+        assert!(
+            !db.dry_run(vec![Bytes::from_static(b"empty_flush")], false)
+                .await
+                .expect("empty flush on empty tree is a no-op")
+        );
+        assert!(
+            !db.dry_run(vec![Bytes::from_static(b"del:missing")], false)
+                .await
+                .expect("deleting missing key on empty tree is a no-op")
+        );
+        assert_eq!(db.local.length(), 0);
+        assert_eq!(db.flushes(), 0);
+
+        db.append(vec![Bytes::from_static(b"put:k=same")], false)
+            .await
+            .expect("seed view");
+        assert!(
+            !db.dry_run(vec![Bytes::from_static(b"put:k=same")], false)
+                .await
+                .expect("writing identical value is a no-op")
+        );
+        assert!(
+            !db.dry_run(vec![Bytes::from_static(b"del:missing")], false)
+                .await
+                .expect("deleting missing key on populated tree is a no-op")
+        );
+        assert_eq!(db.local.length(), 1);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dry_run_invalid_op_returns_err_without_mutating_or_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_primary_key(dir.path(), [45; 32]).unwrap();
+        let db = open_dry_run(&store).await;
+
+        let err = db
+            .dry_run(vec![Bytes::from_static(b"reject")], false)
+            .await
+            .expect_err("rejected op returns Err");
+        assert!(err.to_string().contains("rejected op"));
+        assert_eq!(db.local.length(), 0);
+        assert_eq!(db.flushes(), 0);
+        assert!(!db.closed.load(Ordering::Acquire));
+        assert!(db.last_error().is_none());
+        assert!(!db.is_interrupting());
+
+        let interrupt_err = db
+            .dry_run(vec![Bytes::from_static(b"interrupt")], false)
+            .await
+            .expect_err("interrupted dry_run returns Err");
+        assert!(interrupt_err.to_string().contains("Apply interrupted"));
+        assert!(!db.is_interrupting(), "dry_run interrupt stays isolated");
+        assert!(db.interrupted().is_none());
+        assert!(!db.closed.load(Ordering::Acquire));
+        assert_eq!(db.local.length(), 0);
+
+        // Session remains healthy and accepts real appends afterward.
+        db.append(vec![Bytes::from_static(b"put:after=ok")], false)
+            .await
+            .expect("append succeeds after dry_run error");
+        assert_eq!(db.local.length(), 1);
+        assert_eq!(
+            db.view
+                .bee()
+                .get(b"after")
+                .await
+                .unwrap()
+                .expect("key applied")
+                .value,
+            Bytes::from_static(b"ok")
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cooperative_budget_resets_after_multi_step_and_time_budget() {
+        let mut budget = CooperativeBudget::new();
+        budget.checkpoint().await;
+        budget.checkpoint().await;
+        assert_eq!(budget.steps, 0, "yields and resets after multiple steps");
+
+        if let Some(expired) = std::time::Instant::now().checked_sub(DRAIN_YIELD_BUDGET) {
+            budget.slice_start = expired;
+            budget.checkpoint().await;
+            assert_eq!(
+                budget.steps, 0,
+                "yields immediately once slice exceeds budget"
+            );
+        }
     }
 }
