@@ -791,6 +791,11 @@ impl Writer {
         self.pending.is_some()
     }
 
+    /// The 1-based oplog length the next local append will occupy.
+    pub fn next_append_length(&self) -> u64 {
+        self.append_length
+    }
+
     pub fn pending_node(&self, length: u64) -> Option<Node> {
         self.pending
             .as_ref()?
