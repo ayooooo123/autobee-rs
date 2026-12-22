@@ -2624,18 +2624,18 @@ impl Autobee {
             })
         };
         let block = crate::encoding::encode_oplog(&mut oplog);
-        let root = compact_encoding::hypercore::Node {
+        let root = hypercore::Node {
             index: 0,
             size: block.len() as u64,
             hash: hypercore::crypto::data_hash(&block),
         };
-        let manifest = compact_encoding::hypercore::Manifest {
+        let manifest = hypercore::Manifest {
             version: 2,
-            hash: compact_encoding::hypercore::HashAlgo::Blake2b,
+            hash: hypercore::messages::HashAlgo::Blake2b,
             allow_patch: false,
             quorum: 0,
             signers: vec![],
-            prologue: Some(compact_encoding::hypercore::Prologue {
+            prologue: Some(hypercore::messages::Prologue {
                 hash: hypercore::crypto::tree_hash(&[root]),
                 length: 1,
             }),
