@@ -26,8 +26,8 @@ use crate::types::{Batch, Key, Link, Node, WriterRef};
 pub const DEFAULT_MAX_UNTRUSTED_WRITERS: usize = 128;
 const WRITER_PREFETCH: u64 = 10;
 const BATCH_WRITER_SANITY: usize = 1024;
-const BATCH_OPTIMISTIC_SANITY: u64 = 32;
-const MAX_FORWARD_TIME_DRIFT: u64 = 2 * 3600 * 1000;
+pub(crate) const BATCH_OPTIMISTIC_SANITY: u64 = 32;
+pub(crate) const MAX_FORWARD_TIME_DRIFT: u64 = 2 * 3600 * 1000;
 
 /// The core-coupler side of a writer: announces the core over peers that lack
 /// it (JS `writer.couple()` / `decouple()`).
@@ -789,6 +789,16 @@ impl Writer {
 
     pub fn appending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// The 1-based oplog length the next local append will occupy.
+    pub fn next_append_length(&self) -> u64 {
+        self.append_length
+    }
+
+    /// Number of local oplog nodes waiting to be flushed.
+    pub fn pending_len(&self) -> usize {
+        self.pending.as_ref().map_or(0, Vec::len)
     }
 
     pub fn pending_node(&self, length: u64) -> Option<Node> {
