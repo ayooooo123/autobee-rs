@@ -31,7 +31,10 @@ impl Handlers for KvHandlers {
                     batch.put(value.clone(), value.clone());
                 }
             }
-            batch.flush().await?;
+            batch
+                .flush()
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
             Ok(())
         })
     }
@@ -42,7 +45,7 @@ impl Handlers for KvHandlers {
 }
 
 # async fn demo(store: &Corestore) -> autobee::base::Result<()> {
-let auto = Autobee::open(store, None, Arc::new(KvHandlers)).await?;
+let auto = Autobee::open(store, None, Arc::new(KvHandlers) as Arc<dyn Handlers>).await?;
 auto.append(vec![Bytes::from_static(b"hello")], false).await?;
 auto.update().await?;
 auto.close().await?;
