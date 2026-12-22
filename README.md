@@ -52,7 +52,7 @@ auto.close().await?;
 # Ok(()) }
 ```
 
-Requires Rust **1.95+** (2024 edition) and sibling checkouts (`../compact-encoding-rs`, `../corestore-rs`, `../hyperbee-rs`, `../hypercore-id-encoding-rs`, `../hypercore-rs`, `../hyperschema-rs`, `../protomux-rs`, `../protomux-wakeup-rs`, plus `../peeroxide` for interop tests).
+Requires Rust **1.95+** (2024 edition) and these sibling checkouts: `../compact-encoding-rs`, `../corestore-rs`, `../hyperbee-rs`, `../hypercore-id-encoding-rs`, `../hypercore-rs`, `../hypercore-storage-rs`, `../hyperschema-rs`, `../peeroxide`, `../protomux-rs`, `../protomux-wakeup-rs`, and `../tinyrocks-rs`. `../peeroxide` is required to compile the tests because `[patch.crates-io]` points to it.
 
 ## Architecture & Drain Semantics
 
