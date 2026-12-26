@@ -3437,6 +3437,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_detached_local_writer_still_flushes_a_queued_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_primary_key(dir.path(), [38; 32]).unwrap();
+        let db = open(&store, TestHandler::new(1_000)).await;
+        let system = fork_system(&*db.system.lock().await);
+        {
+            let mut writers = db.writers.lock().await;
+            writers.detach(&db.local_key);
+            // The append lands after local selection but before the pass refreshes writers.
+            writers
+                .append_local(raw_oplog(1, None, None, b"queued"), true)
+                .unwrap();
+            writers.refresh(&system, &db.key).await.unwrap();
+        }
+        assert_eq!(db.local.length(), 0);
+        db.update().await.unwrap();
+        assert_eq!(db.local.length(), 1);
+        db.close().await.unwrap();
+    }
+
     /// Writes one oplog block to a fresh writer core of `db`'s store.
     async fn append_raw(db: &Autobee, name: &str, oplog: crate::encoding::OplogMessageV4) -> Key {
         let core = db.store.get(GetOptions::name(name)).await.unwrap();
