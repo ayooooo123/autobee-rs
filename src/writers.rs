@@ -460,7 +460,8 @@ impl ActiveWriters {
             // autobee 2.13 `reset()`: local nodes processed against a system
             // a landing replaced are re-applied before they are flushed
             writer.processed = 0;
-            if !writer.attached {
+            // A detached local writer can still have an append with no core event to wake it.
+            if !writer.attached && !writer.appending() {
                 // JS `Writer.reset` detaches and closes a caught-up non-head writer here. Doing
                 // that in Rust closed the only session this writer has: the peer's next block --
                 // a delete propagating, say -- then never reached the view, and the group log's
